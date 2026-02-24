@@ -2,13 +2,22 @@ package services
 
 import (
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/run-bigpig/jcp/internal/embed"
 	"github.com/run-bigpig/jcp/internal/models"
+
+	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/transform"
 )
 
 // ConfigService 配置服务
@@ -171,6 +180,10 @@ func (cs *ConfigService) RemoveFromWatchlist(symbol string) error {
 	return nil
 }
 
+// 新浪 suggest 接口：返回 var suggestdata_xxx="record1;record2;...";
+// 每条 record 为逗号分隔：完整代码,类型,短代码,完整代码,名称,,名称,99,1,,,
+var sinaSuggestVarRegex = regexp.MustCompile(`var\s+suggestdata_\d+\s*=\s*"([^"]*)"`)
+
 // stockBasicData stock_basic.json 的数据结构
 type stockBasicData struct {
 	Data struct {
@@ -187,21 +200,94 @@ type StockSearchResult struct {
 	Market   string `json:"market"`
 }
 
-// SearchStocks 搜索股票
-func (cs *ConfigService) SearchStocks(keyword string, limit int) []StockSearchResult {
+// searchStocksFromSina 调用新浪 suggest 接口搜索，失败返回 nil（调用方降级本地）
+func searchStocksFromSina(keyword string, limit int) []StockSearchResult {
+	if keyword == "" || limit <= 0 {
+		return nil
+	}
+	reqURL := "https://suggest3.sinajs.cn/suggest/type=&key=" + url.QueryEscape(keyword) + "&name=suggestdata_" + strconv.FormatInt(time.Now().UnixNano()/1e6, 10)
+	client := &http.Client{Timeout: 8 * time.Second}
+	resp, err := client.Get(reqURL)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	// 新浪接口返回 GBK，与 market_service 一致用 GBK 解码
+	reader := transform.NewReader(resp.Body, simplifiedchinese.GBK.NewDecoder())
+	body, err := io.ReadAll(reader)
+	if err != nil {
+		return nil
+	}
+	subs := sinaSuggestVarRegex.FindStringSubmatch(string(body))
+	if len(subs) != 2 {
+		return nil
+	}
+	content := subs[1]
+	if content == "" {
+		return []StockSearchResult{}
+	}
+	var results []StockSearchResult
+	for _, record := range strings.Split(content, ";") {
+		record = strings.TrimSpace(record)
+		if record == "" {
+			continue
+		}
+		if len(results) >= limit {
+			break
+		}
+		fields := strings.Split(record, ",")
+		if len(fields) < 5 {
+			continue
+		}
+		fullCode := strings.TrimSpace(fields[0])
+		name := strings.TrimSpace(fields[4])
+		if fullCode == "" || name == "" {
+			continue
+		}
+		// 仅保留沪市/深市，过滤港股、美股等
+		lower := strings.ToLower(fullCode)
+		if !strings.HasPrefix(lower, "sh") && !strings.HasPrefix(lower, "sz") {
+			continue
+		}
+		market := sinaSymbolToMarket(fullCode)
+		results = append(results, StockSearchResult{
+			Symbol:   fullCode,
+			Name:     name,
+			Industry: "",
+			Market:   market,
+		})
+	}
+	return results
+}
+
+func sinaSymbolToMarket(symbol string) string {
+	lower := strings.ToLower(symbol)
+	if strings.HasPrefix(lower, "sh") {
+		return "上海"
+	}
+	if strings.HasPrefix(lower, "sz") {
+		return "深圳"
+	}
+	if strings.HasPrefix(lower, "of") {
+		return "场外"
+	}
+	// 港股、美股等无前缀或其它前缀，不填或可扩展
+	return ""
+}
+
+// searchStocksLocal 使用嵌入的本地股票数据搜索（接口失败时降级）
+func searchStocksLocal(keyword string, limit int) []StockSearchResult {
 	if keyword == "" {
 		return []StockSearchResult{}
 	}
-
 	keyword = strings.ToUpper(keyword)
-
-	// 使用嵌入的股票数据
 	var basicData stockBasicData
 	if err := json.Unmarshal(embed.StockBasicJSON, &basicData); err != nil {
 		return []StockSearchResult{}
 	}
-
-	// 找到字段索引
 	var symbolIdx, nameIdx, industryIdx, tsCodeIdx int = -1, -1, -1, -1
 	for i, field := range basicData.Data.Fields {
 		switch field {
@@ -215,52 +301,59 @@ func (cs *ConfigService) SearchStocks(keyword string, limit int) []StockSearchRe
 			tsCodeIdx = i
 		}
 	}
-
 	if symbolIdx < 0 || nameIdx < 0 {
 		return []StockSearchResult{}
 	}
-
 	var results []StockSearchResult
 	for _, item := range basicData.Data.Items {
 		if len(results) >= limit {
 			break
 		}
-
 		symbol, _ := item[symbolIdx].(string)
 		name, _ := item[nameIdx].(string)
-
-		// 匹配代码或名称
 		upperSymbol := strings.ToUpper(symbol)
 		upperName := strings.ToUpper(name)
-
-		if strings.Contains(upperSymbol, keyword) || strings.Contains(upperName, keyword) {
-			var industry, market, fullSymbol string
-			if industryIdx >= 0 && industryIdx < len(item) {
-				industry, _ = item[industryIdx].(string)
-			}
-			// 从 ts_code 获取市场前缀
-			if tsCodeIdx >= 0 && tsCodeIdx < len(item) {
-				tsCode, _ := item[tsCodeIdx].(string)
-				if strings.HasSuffix(tsCode, ".SH") {
-					market = "上海"
-					fullSymbol = "sh" + symbol
-				} else if strings.HasSuffix(tsCode, ".SZ") {
-					market = "深圳"
-					fullSymbol = "sz" + symbol
-				}
-			}
-			if fullSymbol == "" {
-				fullSymbol = symbol
-			}
-
-			results = append(results, StockSearchResult{
-				Symbol:   fullSymbol,
-				Name:     name,
-				Industry: industry,
-				Market:   market,
-			})
+		if !strings.Contains(upperSymbol, keyword) && !strings.Contains(upperName, keyword) {
+			continue
 		}
+		var industry, market, fullSymbol string
+		if industryIdx >= 0 && industryIdx < len(item) {
+			industry, _ = item[industryIdx].(string)
+		}
+		if tsCodeIdx >= 0 && tsCodeIdx < len(item) {
+			tsCode, _ := item[tsCodeIdx].(string)
+			if strings.HasSuffix(tsCode, ".SH") {
+				market = "上海"
+				fullSymbol = "sh" + symbol
+			} else if strings.HasSuffix(tsCode, ".SZ") {
+				market = "深圳"
+				fullSymbol = "sz" + symbol
+			}
+		}
+		if fullSymbol == "" {
+			fullSymbol = symbol
+		}
+		results = append(results, StockSearchResult{
+			Symbol:   fullSymbol,
+			Name:     name,
+			Industry: industry,
+			Market:   market,
+		})
 	}
-
 	return results
+}
+
+// SearchStocks 搜索股票：优先新浪 suggest 接口，失败则降级为本地嵌入数据
+func (cs *ConfigService) SearchStocks(keyword string, limit int) []StockSearchResult {
+	if keyword == "" {
+		return []StockSearchResult{}
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	results := searchStocksFromSina(keyword, limit)
+	if results != nil {
+		return results
+	}
+	return searchStocksLocal(keyword, limit)
 }
