@@ -242,7 +242,7 @@ func searchStocksFromSina(keyword string, limit int) []StockSearchResult {
 		if len(fields) < 5 {
 			continue
 		}
-		fullCode := strings.TrimSpace(fields[0])
+		fullCode := strings.TrimSpace(fields[3])
 		name := strings.TrimSpace(fields[4])
 		if fullCode == "" || name == "" {
 			continue
