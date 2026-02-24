@@ -130,7 +130,7 @@ export const StockList: React.FC<StockListProps> = ({
                       <span className={colors.isDark ? 'text-slate-200' : 'text-slate-700'}>{result.name}</span>
                       <span className="ml-2 font-mono text-accent-2 text-sm">{result.symbol}</span>
                     </div>
-                    <span className={`text-xs ${colors.isDark ? 'text-slate-500' : 'text-slate-400'}`}>{result.market}</span>
+                    <span className={`text-xs no-wrap ${colors.isDark ? 'text-slate-500' : 'text-slate-400'}`}>{result.market}</span>
                   </div>
                   {result.industry && (
                     <div className={`text-xs mt-0.5 ${colors.isDark ? 'text-slate-500' : 'text-slate-400'}`}>{result.industry}</div>
@@ -169,7 +169,7 @@ export const StockList: React.FC<StockListProps> = ({
                       </button>
                     )}
                   </div>
-                  <div className={`text-xs font-mono truncate ${colors.isDark ? 'text-slate-400' : 'text-slate-500'}`}>{stock.symbol}</div>
+                  <div className={`text-xs font-mono truncate text-left ${colors.isDark ? 'text-slate-400' : 'text-slate-500'}`}>{stock.symbol}</div>
                 </div>
                 <div className="text-right">
                   <div className={`font-mono ${isPositive ? 'text-red-500' : 'text-green-500'}`}>
